@@ -1,5 +1,7 @@
 # Freezer
 
+**Use with Cloudflared CLI or Tailscale to let people outside of your network join your league.**
+
 Head-to-head fantasy basketball for one league and the people in it. Live NBA box
 scores land every twenty seconds, every league is rescored from the same raw stat
 lines, and the leaderboard is pushed to open browsers over websockets.
