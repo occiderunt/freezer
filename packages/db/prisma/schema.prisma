@@ -1,0 +1,270 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DraftStatus {
+  SETUP
+  SCHEDULED
+  LIVE
+  COMPLETE
+}
+
+enum MatchupStatus {
+  UPCOMING
+  LIVE
+  FINAL
+}
+
+enum ClaimStatus {
+  PENDING
+  WON
+  LOST
+  CANCELLED
+}
+
+enum TradeStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  CANCELLED
+  VETOED
+  EXECUTED
+  EXPIRED
+  FAILED
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  displayName  String
+  createdAt    DateTime @default(now())
+
+  teams    Team[]
+  leagues  League[] @relation("Commissioner")
+}
+
+model League {
+  id             String      @id @default(cuid())
+  name           String
+  inviteCode     String      @unique
+  commissionerId String
+  sport          String      @default("nba")
+  teamCount      Int         @default(8)
+  scoring        Json
+  rosterSlots    Json
+  draftStatus    DraftStatus @default(SETUP)
+  draftStartsAt  DateTime?
+  pickOrder      Json?
+  currentPick    Int         @default(0)
+  faabBudget     Int         @default(100)
+  waiverHours    Int         @default(24)
+  tradeVetoHours Int         @default(24)
+  createdAt      DateTime    @default(now())
+
+  commissioner User          @relation("Commissioner", fields: [commissionerId], references: [id], onDelete: Cascade)
+  teams        Team[]
+  matchups     Matchup[]
+  draftPicks   DraftPick[]
+  claims       WaiverClaim[]
+  trades       Trade[]
+
+  @@index([commissionerId])
+}
+
+model Team {
+  id         String   @id @default(cuid())
+  leagueId   String
+  userId     String
+  name       String
+  draftSlot  Int?
+  autoDraft  Boolean  @default(false)
+  faabSpent  Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  league   League        @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roster   RosterEntry[]
+  lineups  LineupEntry[]
+  picks    DraftPick[]
+  homeSide Matchup[]     @relation("HomeTeam")
+  awaySide Matchup[]     @relation("AwayTeam")
+  claims   WaiverClaim[]
+  offers   Trade[]       @relation("Proposer")
+  incoming Trade[]       @relation("Receiver")
+
+  @@unique([leagueId, userId])
+  @@index([userId])
+}
+
+model Player {
+  id          String   @id
+  name        String
+  teamAbbr    String?
+  teamId      String?
+  position    String
+  headshot    String?
+  injured     Boolean  @default(false)
+  active      Boolean  @default(true)
+  waiverUntil DateTime?
+  updatedAt   DateTime @updatedAt
+
+  stats      PlayerGameStat[]
+  rosters    RosterEntry[]
+  lineups    LineupEntry[]
+  picks      DraftPick[]
+  claims     WaiverClaim[]
+  tradeItems TradePlayer[]
+
+  @@index([active])
+  @@index([teamAbbr])
+  @@index([waiverUntil])
+}
+
+model PlayerGameStat {
+  id            String   @id @default(cuid())
+  playerId      String
+  eventId       String
+  gameDate      DateTime
+  opponent      String?
+  stats         Json
+  fantasyPoints Float
+  minutes       Float    @default(0)
+  updatedAt     DateTime @updatedAt
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([playerId, eventId])
+  @@index([gameDate])
+}
+
+model RosterEntry {
+  id        String   @id @default(cuid())
+  teamId    String
+  playerId  String
+  slot      String   @default("BN")
+  addedAt   DateTime @default(now())
+
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, playerId])
+  @@index([playerId])
+}
+
+model LineupEntry {
+  id       String   @id @default(cuid())
+  teamId   String
+  playerId String
+  gameDate DateTime @db.Date
+  slot     String
+
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, playerId, gameDate])
+  @@index([teamId, gameDate])
+}
+
+model Matchup {
+  id        String        @id @default(cuid())
+  leagueId  String
+  period    Int
+  weekStart DateTime
+  weekEnd   DateTime
+  homeTeamId String
+  awayTeamId String
+  homeScore Float         @default(0)
+  awayScore Float         @default(0)
+  status    MatchupStatus @default(UPCOMING)
+
+  league   League @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  homeTeam Team   @relation("HomeTeam", fields: [homeTeamId], references: [id], onDelete: Cascade)
+  awayTeam Team   @relation("AwayTeam", fields: [awayTeamId], references: [id], onDelete: Cascade)
+
+  @@unique([leagueId, period, homeTeamId])
+  @@index([leagueId, weekStart])
+}
+
+model DraftPick {
+  id         String   @id @default(cuid())
+  leagueId   String
+  pickNumber Int
+  round      Int
+  teamId     String
+  playerId   String
+  auto       Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  league League @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([leagueId, pickNumber])
+  @@unique([leagueId, playerId])
+  @@index([leagueId, createdAt])
+}
+
+/// A blind FAAB bid. Claims sit PENDING until the waiver sweep awards them.
+model WaiverClaim {
+  id           String      @id @default(cuid())
+  leagueId     String
+  teamId       String
+  playerId     String
+  bid          Int
+  dropPlayerId String?
+  status       ClaimStatus @default(PENDING)
+  note         String?
+  createdAt    DateTime    @default(now())
+  processedAt  DateTime?
+
+  league League @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@index([leagueId, status])
+  @@index([teamId, status])
+  @@index([playerId, status])
+}
+
+/// A two-sided offer. Accepting starts a veto window; only the sweep executes it.
+model Trade {
+  id              String      @id @default(cuid())
+  leagueId        String
+  proposingTeamId String
+  receivingTeamId String
+  status          TradeStatus @default(PENDING)
+  message         String?
+  createdAt       DateTime    @default(now())
+  expiresAt       DateTime
+  executeAt       DateTime?
+  resolvedAt      DateTime?
+
+  league   League        @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  proposer Team          @relation("Proposer", fields: [proposingTeamId], references: [id], onDelete: Cascade)
+  receiver Team          @relation("Receiver", fields: [receivingTeamId], references: [id], onDelete: Cascade)
+  items    TradePlayer[]
+
+  @@index([leagueId, status])
+  @@index([receivingTeamId, status])
+}
+
+model TradePlayer {
+  id         String @id @default(cuid())
+  tradeId    String
+  fromTeamId String
+  toTeamId   String
+  playerId   String
+
+  trade  Trade  @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([tradeId, playerId])
+  @@index([tradeId])
+}

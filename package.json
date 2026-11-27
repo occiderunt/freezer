@@ -1,0 +1,24 @@
+{
+  "name": "freezer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Freezer - fantasy basketball, live.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build:shared": "npm run build -w @freezer/shared",
+    "build:db": "npm run generate -w @freezer/db",
+    "build:api": "npm run build -w @freezer/api",
+    "build:worker": "npm run build -w @freezer/worker",
+    "build:web": "npm run build -w @freezer/web",
+    "build": "npm run build:shared && npm run build:db && npm run build:api && npm run build:worker && npm run build:web",
+    "up": "docker compose up -d --build",
+    "down": "docker compose down",
+    "logs": "docker compose logs -f api worker web"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

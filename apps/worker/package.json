@@ -1,0 +1,20 @@
+{
+  "name": "@freezer/worker",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@freezer/db": "*",
+    "@freezer/shared": "*",
+    "bullmq": "^5.34.10",
+    "ioredis": "^5.4.2",
+    "bcryptjs": "^2.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "typescript": "^5.7.3"
+  }
+}
