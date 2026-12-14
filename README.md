@@ -102,6 +102,8 @@ Draft is a snake draft with autopick. Teams with `autoDraft` get a queued job
 the worker calls a signed internal endpoint (`x-worker-secret`) rather than
 duplicating the pick logic.
 
+**Update: added two IL slots per roster.**
+
 ## API
 
 All routes are under `/v1` and require `Authorization: Bearer <jwt>` except
