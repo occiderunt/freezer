@@ -14,9 +14,22 @@ export class PlayersController {
     @Query("leagueId") leagueId?: string,
     @Query("q") q?: string,
     @Query("position") position?: string,
+    @Query("status") status?: string,
+    @Query("sort") sort?: string,
+    @Query("dir") dir?: string,
     @Query("limit") limit?: string,
+    @Query("offset") offset?: string,
   ) {
-    return this.players.search(user.sub, { leagueId, q, position, limit: limit ? Number(limit) : undefined });
+    return this.players.search(user.sub, {
+      leagueId,
+      q,
+      position,
+      status,
+      sort,
+      dir,
+      limit: limit ? Number(limit) : undefined,
+      offset: offset ? Number(offset) : undefined,
+    });
   }
 
   @Get(":id")

@@ -5,7 +5,14 @@ import {
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
-import { canFillSlot, normalizePosition, weekWindow, type DraftState, type DraftPickDTO } from "@freezer/shared";
+import {
+  canFillSlot,
+  isNonScoringSlot,
+  normalizePosition,
+  weekWindow,
+  type DraftState,
+  type DraftPickDTO,
+} from "@freezer/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { QueueService } from "../queue/queue.service";
 import { LiveService } from "../live/live.service";
@@ -48,7 +55,7 @@ export class DraftService {
     const myTeam = league.teams.find((t) => t.userId === userId);
     if (!myTeam) throw new ForbiddenException("You are not in this league.");
 
-    const slots = league.rosterSlots as string[];
+    const slots = draftSlots(league.rosterSlots as string[]);
     const order = this.orderFor(league);
     const totalPicks = slots.length * league.teams.length;
     const onClockId =
@@ -119,7 +126,7 @@ export class DraftService {
     if (league.draftStatus !== "LIVE") throw new ConflictException("The draft is not live.");
 
     const order = this.orderFor(league);
-    const totalPicks = (league.rosterSlots as string[]).length * league.teams.length;
+    const totalPicks = draftSlots(league.rosterSlots as string[]).length * league.teams.length;
     if (league.currentPick >= totalPicks) throw new ConflictException("The draft board is full.");
 
     const teamId = this.teamAt(order, league.teams.length, league.currentPick);
@@ -139,14 +146,14 @@ export class DraftService {
     if (!league || league.draftStatus !== "LIVE") return null;
 
     const order = this.orderFor(league);
-    const totalPicks = (league.rosterSlots as string[]).length * league.teams.length;
+    const totalPicks = draftSlots(league.rosterSlots as string[]).length * league.teams.length;
     if (league.currentPick >= totalPicks) return null;
 
     const teamId = this.teamAt(order, league.teams.length, league.currentPick);
     const team = league.teams.find((t) => t.id === teamId);
     if (!team) return null;
 
-    const best = await this.bestAvailable(leagueId, team.id, league.rosterSlots as string[]);
+    const best = await this.bestAvailable(leagueId, team.id, draftSlots(league.rosterSlots as string[]));
     if (!best) return null;
     return this.executePick(leagueId, best, true);
   }
@@ -160,7 +167,7 @@ export class DraftService {
     if (league.draftStatus !== "LIVE") throw new ConflictException("The draft is not live.");
 
     const order = this.orderFor(league);
-    const slots = league.rosterSlots as string[];
+    const slots = draftSlots(league.rosterSlots as string[]);
     const totalPicks = slots.length * league.teams.length;
     const pickIndex = league.currentPick;
     if (pickIndex >= totalPicks) throw new ConflictException("The draft board is full.");
@@ -229,7 +236,7 @@ export class DraftService {
     order: string[],
     slots: string[],
   ) {
-    const totalPicks = teamCount * slots.length;
+    const totalPicks = teamCount * draftSlots(slots).length;
     if (pickIndex >= totalPicks) return;
     const nextTeamId = this.teamAt(order, teamCount, pickIndex);
     if (!nextTeamId) return;
@@ -240,20 +247,27 @@ export class DraftService {
     await this.broadcast(leagueId);
   }
 
-  private async bestAvailable(leagueId: string, teamId: string, slots: string[]): Promise<string | null> {
+  private async bestAvailable(leagueId: string, teamId: string, allSlots: string[]): Promise<string | null> {
     const takenRows = await this.prisma.draftPick.findMany({ where: { leagueId }, select: { playerId: true } });
     const taken = takenRows.map((p) => p.playerId);
+    const slots = draftSlots(allSlots);
 
     const roster = await this.prisma.rosterEntry.findMany({
       where: { teamId },
       include: { player: true },
       orderBy: { addedAt: "asc" },
     });
-    const filled: string[] = [];
+    const open = new Map<string, number>();
+    for (const slot of slots) open.set(slot, (open.get(slot) ?? 0) + 1);
     for (const entry of roster) {
-      const slot = slots.find((s) => s !== "BN" && canFillSlot(s, entry.player.position) && !filled.includes(s));
-      if (slot) filled.push(slot);
+      for (const [slot, count] of open) {
+        if (count > 0 && canFillSlot(slot, entry.player.position)) {
+          open.set(slot, count - 1);
+          break;
+        }
+      }
     }
+    const openSlots = [...open.entries()].filter(([, count]) => count > 0).map(([slot]) => slot);
 
     const candidates = await this.prisma.player.findMany({
       where: { active: true, ...(taken.length ? { id: { notIn: taken } } : {}) },
@@ -271,7 +285,7 @@ export class DraftService {
     let bestId: string | null = null;
     let bestScore = -Infinity;
     for (const player of candidates) {
-      const need = slots.some((s) => s !== "BN" && !filled.includes(s) && canFillSlot(s, player.position));
+      const need = openSlots.some((s) => canFillSlot(s, player.position));
       const score = (points.get(player.id) ?? 0) + (need ? 8 : 0) + (player.injured ? -4 : 0) + Math.random() * 0.5;
       if (score > bestScore) {
         bestScore = score;
@@ -291,7 +305,7 @@ export class DraftService {
     });
     if (!state) return;
     const order = this.orderFor(state);
-    const totalPicks = (state.rosterSlots as string[]).length * state.teams.length;
+    const totalPicks = draftSlots(state.rosterSlots as string[]).length * state.teams.length;
     const onClockId =
       state.draftStatus === "LIVE" && state.currentPick < totalPicks
         ? this.teamAt(order, state.teams.length, state.currentPick)
@@ -319,6 +333,10 @@ export class DraftService {
       },
     });
   }
+}
+
+function draftSlots(slots: string[]): string[] {
+  return slots.filter((s) => !isNonScoringSlot(s));
 }
 
 function shuffle<T>(items: T[]): T[] {

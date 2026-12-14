@@ -5,7 +5,7 @@ import { connection, redis } from "./lib/redis";
 import { pollSlate, syncPlayers } from "./lib/ingest";
 import { ensureMatchups } from "./lib/matchups";
 import { scoreAllLeagues, scoreLeague } from "./lib/scoring";
-import { seedDemo } from "./lib/seed";
+import { ensureIlSlots, seedDemo } from "./lib/seed";
 
 const queue = new Queue(QUEUE_NAME, { connection });
 
@@ -86,6 +86,8 @@ async function boot() {
     log("player catalog is thin, syncing from ESPN before anything else");
     await syncPlayers();
   }
+
+  await ensureIlSlots();
 
   if (process.env.SEED_DEMO === "true") {
     const result = await seedDemo();

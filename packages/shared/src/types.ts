@@ -34,6 +34,33 @@ export interface PlayerDTO {
   waiverUntil?: string | null;
 }
 
+export interface PlayerSearchRow {
+  id: string;
+  name: string;
+  teamAbbr: string | null;
+  teamId: string | null;
+  position: string;
+  rawPosition: string;
+  headshot: string | null;
+  injured: boolean;
+  active: boolean;
+  weekPoints: number;
+  gamesPlayed: number;
+  ownedByTeamId: string | null;
+  ownedByTeamName: string | null;
+  isMine: boolean;
+  waiverUntil: string | null;
+}
+
+export interface PlayerSearchResult {
+  players: PlayerSearchRow[];
+  total: number;
+  offset: number;
+  limit: number;
+  availableCount: number;
+  totalCount: number;
+}
+
 export interface RosterPlayerDTO extends PlayerDTO {
   slot: string;
   todayPoints: number;

@@ -148,8 +148,13 @@ export class WaiversService {
       if (dropPlayerId === playerId) throw new BadRequestException("You cannot drop the player you are claiming.");
       const onRoster = roster.find((r) => r.playerId === dropPlayerId);
       if (!onRoster) throw new BadRequestException("That drop is not on your roster.");
-    } else if (roster.length >= slots.length) {
-      throw new BadRequestException("Your roster is full. Pick someone to drop with the claim.");
+    }
+    if (!claimSlotFor(roster, dropPlayerId, player.injured, slots)) {
+      throw new BadRequestException(
+        dropPlayerId
+          ? "That drop does not open a spot for this player. Drop an active or bench player."
+          : "Your roster is full. Pick someone to drop with the claim.",
+      );
     }
 
     await this.prisma.waiverClaim.create({
@@ -254,14 +259,12 @@ export class WaiversService {
       }
 
       const roster = await this.prisma.rosterEntry.findMany({ where: { teamId: claim.teamId } });
-      if (claim.dropPlayerId) {
-        const drop = roster.find((r) => r.playerId === claim.dropPlayerId);
-        if (!drop) {
-          await this.closeClaim(claim.id, "LOST");
-          lost += 1;
-          continue;
-        }
-      } else if (roster.length >= slots.length) {
+      if (claim.dropPlayerId && !roster.some((r) => r.playerId === claim.dropPlayerId)) {
+        await this.closeClaim(claim.id, "LOST");
+        lost += 1;
+        continue;
+      }
+      if (!claimSlotFor(roster, claim.dropPlayerId, player.injured, slots)) {
         await this.closeClaim(claim.id, "LOST");
         lost += 1;
         continue;
@@ -284,8 +287,13 @@ export class WaiversService {
           });
         }
 
+        const freshRoster = await tx.rosterEntry.findMany({
+          where: { teamId: claim.teamId },
+          select: { playerId: true, slot: true },
+        });
+        const claimSlot = claimSlotFor(freshRoster, null, player.injured, slots) ?? "BN";
         await tx.rosterEntry.create({
-          data: { teamId: claim.teamId, playerId: claim.playerId, slot: "BN" },
+          data: { teamId: claim.teamId, playerId: claim.playerId, slot: claimSlot },
         });
         await tx.player.update({ where: { id: claim.playerId }, data: { waiverUntil: null } });
         await tx.team.update({
@@ -365,4 +373,21 @@ export class WaiversService {
 
 function round(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+
+function claimSlotFor(
+  roster: Array<{ playerId: string; slot: string }>,
+  dropPlayerId: string | null,
+  injured: boolean,
+  slots: string[],
+): string | null {
+  const remaining = dropPlayerId ? roster.filter((r) => r.playerId !== dropPlayerId) : roster;
+  const nonIlCap = slots.filter((s) => s !== "IL").length;
+  const ilCap = slots.length - nonIlCap;
+  const nonIl = remaining.filter((r) => r.slot !== "IL").length;
+  const il = remaining.length - nonIl;
+  if (nonIl < nonIlCap) return "BN";
+  if (injured && il < ilCap) return "IL";
+  return null;
 }

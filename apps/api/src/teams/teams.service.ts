@@ -3,10 +3,10 @@ import {
   canFillSlot,
   dateKey,
   dayRange,
+  isNonScoringSlot,
   normalizePosition,
   weekWindow,
   type RosterPlayerDTO,
-  type WeekWindow,
 } from "@freezer/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { LeaguesService } from "../leagues/leagues.service";
@@ -68,6 +68,7 @@ export class TeamsService {
     const weekMap = new Map(weekStats.map((s) => [s.playerId, s._sum.fantasyPoints ?? 0]));
     const todayMap = new Map(todayStats.map((s) => [s.playerId, s._sum.fantasyPoints ?? 0]));
     const lineupMap = new Map(todayLineup.map((l) => [l.playerId, l.slot]));
+    const startedToday = new Set(todayStats.map((s) => s.playerId));
 
     const roster: RosterPlayerDTO[] = entries.map((entry) => ({
       id: entry.player.id,
@@ -82,7 +83,7 @@ export class TeamsService {
       todayPoints: round(todayMap.get(entry.playerId) ?? 0),
       weekPoints: round(weekMap.get(entry.playerId) ?? 0),
       gamePoints: round(todayMap.get(entry.playerId) ?? 0),
-      locked: (todayMap.get(entry.playerId) ?? 0) !== 0,
+      locked: startedToday.has(entry.playerId),
     }));
 
     return {
@@ -116,10 +117,9 @@ export class TeamsService {
 
     const league = team.league;
     const slots = league.rosterSlots as string[];
+    const nonIlSlots = slots.filter((s) => s !== "IL");
+    const ilCapacity = slots.length - nonIlSlots.length;
     const roster = await this.prisma.rosterEntry.findMany({ where: { teamId } });
-    if (roster.length >= slots.length) {
-      throw new BadRequestException("Your roster is full. Drop someone first.");
-    }
     if (roster.some((r) => r.playerId === playerId)) {
       throw new BadRequestException("That player is already on your roster.");
     }
@@ -138,19 +138,31 @@ export class TeamsService {
     }
 
     const today = new Date(dateKey());
-    const lineup = await this.prisma.lineupEntry.findMany({ where: { teamId, gameDate: today } });
     const used = new Map<string, number>();
-    for (const l of lineup) used.set(l.slot, (used.get(l.slot) ?? 0) + 1);
+    for (const entry of roster) used.set(entry.slot, (used.get(entry.slot) ?? 0) + 1);
+    const nonIlCount = roster.filter((r) => r.slot !== "IL").length;
+    const ilCount = roster.filter((r) => r.slot === "IL").length;
 
-    let target = "BN";
-    for (const slot of slots) {
-      if (slot === "BN") continue;
-      if (!canFillSlot(slot, player.position)) continue;
-      const capacity = slots.filter((s) => s === slot).length;
-      if ((used.get(slot) ?? 0) < capacity) {
-        target = slot;
-        break;
+    let target: string | null = null;
+    if (nonIlCount < nonIlSlots.length) {
+      target = "BN";
+      for (const slot of nonIlSlots) {
+        if (slot === "BN") continue;
+        if (!canFillSlot(slot, player.position)) continue;
+        const capacity = nonIlSlots.filter((s) => s === slot).length;
+        if ((used.get(slot) ?? 0) < capacity) {
+          target = slot;
+          break;
+        }
       }
+    } else if (player.injured && ilCount < ilCapacity) {
+      target = "IL";
+    } else {
+      throw new BadRequestException(
+        ilCapacity > 0
+          ? "Your roster is full. Drop someone first, or move an injured player to IL."
+          : "Your roster is full. Drop someone first.",
+      );
     }
 
     await this.prisma.$transaction([
@@ -196,6 +208,22 @@ export class TeamsService {
       throw new BadRequestException("Send a list of player and slot assignments.");
     }
 
+    const today = new Date(dateKey());
+    const todayLineup = await this.prisma.lineupEntry.findMany({ where: { teamId, gameDate: today } });
+    const currentSlot = new Map(todayLineup.map((l) => [l.playerId, l.slot]));
+    for (const entry of roster) {
+      if (!currentSlot.has(entry.playerId)) currentSlot.set(entry.playerId, entry.slot);
+    }
+    const todayRange = dayRange();
+    const startedToday = await this.prisma.playerGameStat.findMany({
+      where: {
+        playerId: { in: roster.map((r) => r.playerId) },
+        gameDate: { gte: todayRange.start, lt: todayRange.end },
+      },
+      select: { playerId: true },
+    });
+    const locked = new Set(startedToday.map((s) => s.playerId));
+
     const seenPlayers = new Set<string>();
     const counts = new Map<string, number>();
     for (const item of assignments) {
@@ -207,21 +235,32 @@ export class TeamsService {
       counts.set(item.slot, (counts.get(item.slot) ?? 0) + 1);
     }
 
+    const nonIlSlots = slots.filter((s) => s !== "IL");
     for (const [slot, count] of counts) {
-      const capacity = slot === "BN" ? slots.length : slots.filter((s) => s === slot).length;
+      if (slot === "BN") continue;
+      const capacity = slots.filter((s) => s === slot).length;
       if (count > capacity) throw new BadRequestException(`Too many players in ${slot}.`);
+    }
+    const nonIlAssigned = assignments.filter((a) => a.slot !== "IL").length;
+    if (nonIlAssigned > nonIlSlots.length) {
+      throw new BadRequestException("Too many players on the active roster. Move someone to IL or drop them.");
     }
 
     const players = await this.prisma.player.findMany({ where: { id: { in: [...seenPlayers] } } });
-    const positionById = new Map(players.map((p) => [p.id, p.position]));
+    const playerById = new Map(players.map((p) => [p.id, p]));
     for (const item of assignments) {
-      if (item.slot === "BN") continue;
-      if (!canFillSlot(item.slot, positionById.get(item.playerId))) {
-        throw new BadRequestException(`${positionById.get(item.playerId) ?? "That player"} cannot fill ${item.slot}.`);
+      const player = playerById.get(item.playerId);
+      if (!player) throw new BadRequestException("That player is not on this roster.");
+      if (item.slot !== "BN" && !canFillSlot(item.slot, player.position, player.injured)) {
+        if (item.slot === "IL") {
+          throw new BadRequestException(`${player.name} is not injured and cannot go on IL.`);
+        }
+        throw new BadRequestException(`${player.name} cannot fill ${item.slot}.`);
+      }
+      if (locked.has(item.playerId) && currentSlot.get(item.playerId) !== item.slot) {
+        throw new BadRequestException(`${player.name} is locked for today. Their game has already started.`);
       }
     }
-
-    const today = new Date(dateKey());
     await this.prisma.$transaction([
       this.prisma.lineupEntry.deleteMany({ where: { teamId, gameDate: today } }),
       this.prisma.lineupEntry.createMany({
@@ -243,24 +282,32 @@ export class TeamsService {
   async autoLineup(teamId: string, userId: string) {
     const detail = await this.get(teamId, userId);
     const slots = detail.league.rosterSlots as string[];
-    const starters = slots.filter((s) => s !== "BN");
-    const order = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"]
-      .filter((s) => starters.includes(s))
-      .concat(starters.filter((s) => !["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"].includes(s)));
+    const starters = slots.filter((s) => !isNonScoringSlot(s));
+    const order = [...starters].sort((a, b) => starterRank(a) - starterRank(b));
+    const ilCapacity = slots.filter((s) => s === "IL").length;
 
     const pool = [...detail.roster].sort((a, b) => b.weekPoints - a.weekPoints);
     const used = new Set<string>();
     const assignments: Array<{ playerId: string; slot: string }> = [];
 
     for (const slot of order) {
-      const pick = pool.find((p) => !used.has(p.id) && canFillSlot(slot, p.position));
+      const pick =
+        pool.find((p) => !used.has(p.id) && !p.injured && canFillSlot(slot, p.position, p.injured)) ??
+        pool.find((p) => !used.has(p.id) && canFillSlot(slot, p.position, p.injured));
       if (pick) {
         used.add(pick.id);
         assignments.push({ playerId: pick.id, slot });
       }
     }
+    let ilUsed = 0;
     for (const p of pool) {
-      if (!used.has(p.id)) assignments.push({ playerId: p.id, slot: "BN" });
+      if (used.has(p.id)) continue;
+      if (p.injured && ilUsed < ilCapacity) {
+        ilUsed += 1;
+        assignments.push({ playerId: p.id, slot: "IL" });
+      } else {
+        assignments.push({ playerId: p.id, slot: "BN" });
+      }
     }
     return this.setLineup(teamId, userId, assignments);
   }
@@ -285,7 +332,14 @@ const SLOT_RANK: Record<string, number> = {
   F: 6,
   UTIL: 7,
   BN: 8,
+  IL: 9,
 };
+
+function starterRank(slot: string): number {
+  const order = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"];
+  const i = order.indexOf(slot);
+  return i === -1 ? 99 : i;
+}
 
 function sortRoster(roster: RosterPlayerDTO[]): RosterPlayerDTO[] {
   return roster.sort((a, b) => (SLOT_RANK[a.slot] ?? 9) - (SLOT_RANK[b.slot] ?? 9) || b.weekPoints - a.weekPoints);

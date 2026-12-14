@@ -4,6 +4,7 @@ import {
   DEFAULT_SCORING_RULES,
   SLOT_ORDER,
   canFillSlot,
+  isNonScoringSlot,
   weekWindow,
 } from "@freezer/shared";
 import { hash } from "bcryptjs";
@@ -131,7 +132,7 @@ async function draftAllTeams(leagueId: string) {
     where: { id: leagueId },
     include: { teams: true },
   });
-  const slots = league.rosterSlots as string[];
+  const slots = (league.rosterSlots as string[]).filter((s) => !isNonScoringSlot(s));
   const teams = [...league.teams].sort((a, b) => (a.draftSlot ?? 99) - (b.draftSlot ?? 99));
 
   const week = weekWindow();
@@ -192,7 +193,7 @@ async function draftAllTeams(leagueId: string) {
 
   for (const team of teams) {
     const roster = (byTeam.get(team.id) ?? []).sort((a, b) => b.points - a.points);
-    const ordered = slots.filter((s) => s !== "BN").sort((a, b) => rank(a) - rank(b));
+    const ordered = slots.filter((s) => !isNonScoringSlot(s)).sort((a, b) => rank(a) - rank(b));
     const used = new Set<string>();
     const assignments: Array<{ playerId: string; slot: string }> = [];
 
@@ -219,4 +220,22 @@ async function draftAllTeams(leagueId: string) {
 function rank(slot: string): number {
   const i = SLOT_ORDER.indexOf(slot);
   return i === -1 ? 99 : i;
+}
+
+
+/** Existing leagues seeded before IL existed get the standard two IL slots. */
+export async function ensureIlSlots(): Promise<number> {
+  const leagues = await prisma.league.findMany({ select: { id: true, rosterSlots: true } });
+  let updated = 0;
+  for (const league of leagues) {
+    const slots = Array.isArray(league.rosterSlots) ? (league.rosterSlots as string[]) : [];
+    if (slots.includes("IL")) continue;
+    await prisma.league.update({
+      where: { id: league.id },
+      data: { rosterSlots: [...slots, "IL", "IL"] as unknown as object },
+    });
+    updated += 1;
+  }
+  if (updated > 0) log(`added IL slots to ${updated} existing league${updated === 1 ? "" : "s"}`);
+  return updated;
 }

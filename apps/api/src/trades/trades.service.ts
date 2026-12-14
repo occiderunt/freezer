@@ -31,7 +31,14 @@ type TradeRow = {
     playerId: string;
     fromTeamId: string;
     toTeamId: string;
-    player: { id: string; name: string; position: string; teamAbbr: string | null; headshot: string | null };
+    player: {
+      id: string;
+      name: string;
+      position: string;
+      teamAbbr: string | null;
+      headshot: string | null;
+      injured: boolean;
+    };
   }>;
 };
 
@@ -94,12 +101,16 @@ export class TradesService {
     if (theirs.length !== get.length) throw new BadRequestException("That player is not on their roster.");
 
     const slots = league.rosterSlots as string[];
-    const myCount = await this.prisma.rosterEntry.count({ where: { teamId: team.id } });
-    const theirCount = await this.prisma.rosterEntry.count({ where: { teamId: receiver.id } });
-    if (myCount - give.length + get.length > slots.length) {
+    const [myRoster, theirRoster, givePlayers, getPlayers] = await Promise.all([
+      this.prisma.rosterEntry.findMany({ where: { teamId: team.id }, select: { playerId: true, slot: true } }),
+      this.prisma.rosterEntry.findMany({ where: { teamId: receiver.id }, select: { playerId: true, slot: true } }),
+      this.prisma.player.findMany({ where: { id: { in: give } }, select: { id: true, injured: true } }),
+      this.prisma.player.findMany({ where: { id: { in: get } }, select: { id: true, injured: true } }),
+    ]);
+    if (!this.fitsRoster(myRoster, give, getPlayers, slots)) {
       throw new BadRequestException("That trade would push your roster over the limit.");
     }
-    if (theirCount - get.length + give.length > slots.length) {
+    if (!this.fitsRoster(theirRoster, get, givePlayers, slots)) {
       throw new BadRequestException("That trade would push their roster over the limit.");
     }
 
@@ -143,14 +154,19 @@ export class TradesService {
     if (trade.status !== "PENDING") throw new ConflictException("That offer is no longer open.");
     if (trade.expiresAt <= new Date()) throw new ConflictException("That offer expired.");
 
-    const myCount = await this.prisma.rosterEntry.count({ where: { teamId: team.id } });
-    const theirCount = await this.prisma.rosterEntry.count({
-      where: { teamId: trade.proposingTeamId },
-    });
     const slots = league.rosterSlots as string[];
-    const give = trade.items.filter((i) => i.fromTeamId === team.id).length;
-    const get = trade.items.filter((i) => i.toTeamId === team.id).length;
-    if (myCount - give + get > slots.length || theirCount - get + give > slots.length) {
+    const [myRoster, theirRoster] = await Promise.all([
+      this.prisma.rosterEntry.findMany({ where: { teamId: team.id }, select: { playerId: true, slot: true } }),
+      this.prisma.rosterEntry.findMany({
+        where: { teamId: trade.proposingTeamId },
+        select: { playerId: true, slot: true },
+      }),
+    ]);
+    const myOut = trade.items.filter((i) => i.fromTeamId === team.id).map((i) => i.playerId);
+    const myIn = trade.items.filter((i) => i.toTeamId === team.id).map((i) => i.player);
+    const theirOut = trade.items.filter((i) => i.fromTeamId === trade.proposingTeamId).map((i) => i.playerId);
+    const theirIn = trade.items.filter((i) => i.toTeamId === trade.proposingTeamId).map((i) => i.player);
+    if (!this.fitsRoster(myRoster, myOut, myIn, slots) || !this.fitsRoster(theirRoster, theirOut, theirIn, slots)) {
       throw new BadRequestException("Roster limits make that trade impossible right now.");
     }
 
@@ -263,6 +279,10 @@ export class TradesService {
       include: { proposer: true, receiver: true, items: { include: { player: true } } },
     });
     if (!trade || trade.status !== "ACCEPTED") return false;
+    const league = await this.prisma.league.findUnique({ where: { id: trade.leagueId } });
+    const slots = (league?.rosterSlots ?? []) as string[];
+    const nonIlCap = slots.filter((s) => s !== "IL").length;
+    const ilCap = slots.length - nonIlCap;
 
     try {
       await this.prisma.$transaction(async (tx) => {
@@ -274,8 +294,20 @@ export class TradesService {
 
           await tx.lineupEntry.deleteMany({ where: { playerId: item.playerId } });
           await tx.rosterEntry.delete({ where: { id: entry.id } });
+
+          const current = await tx.rosterEntry.findMany({
+            where: { teamId: item.toTeamId },
+            select: { slot: true },
+          });
+          const nonIlNow = current.filter((r) => r.slot !== "IL").length;
+          const ilNow = current.length - nonIlNow;
+          let target = "BN";
+          if (nonIlNow >= nonIlCap) {
+            if (item.player.injured && ilNow < ilCap) target = "IL";
+            else throw new Error(`${item.toTeamId} has no roster room for ${item.player.name}.`);
+          }
           await tx.rosterEntry.create({
-            data: { teamId: item.toTeamId, playerId: item.playerId, slot: "BN" },
+            data: { teamId: item.toTeamId, playerId: item.playerId, slot: target },
           });
         }
 
@@ -300,6 +332,25 @@ export class TradesService {
         message: `Trade executed: ${trade.items.map((i) => i.player.name).join(", ")} changed hands.`,
       },
     });
+    return true;
+  }
+
+  private fitsRoster(
+    entries: Array<{ playerId: string; slot: string }>,
+    removeIds: string[],
+    incoming: Array<{ id: string; injured: boolean }>,
+    slots: string[],
+  ): boolean {
+    const remaining = entries.filter((e) => !removeIds.includes(e.playerId));
+    const nonIlCap = slots.filter((s) => s !== "IL").length;
+    const ilCap = slots.length - nonIlCap;
+    let nonIl = remaining.filter((e) => e.slot !== "IL").length;
+    let il = remaining.length - nonIl;
+    for (const player of incoming) {
+      if (nonIl < nonIlCap) nonIl += 1;
+      else if (player.injured && il < ilCap) il += 1;
+      else return false;
+    }
     return true;
   }
 

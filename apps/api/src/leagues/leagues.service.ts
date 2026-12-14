@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import {
   DEFAULT_ROSTER_SLOTS,
   DEFAULT_SCORING_RULES,
+  isNonScoringSlot,
   keys,
   weekWindow,
   type LeagueDTO,
@@ -218,7 +219,7 @@ export class LeaguesService {
       if (slots.length < 1 || slots.length > 25) {
         throw new BadRequestException("Rosters run 1 to 25 slots.");
       }
-      if (!slots.some((s) => s !== "BN")) {
+      if (!slots.some((s) => !isNonScoringSlot(s))) {
         throw new BadRequestException("A roster needs at least one starter.");
       }
       for (const slot of SLOT_NAMES) {
@@ -230,6 +231,15 @@ export class LeaguesService {
       if (slots.length < biggest) {
         throw new BadRequestException(
           `The fullest roster has ${biggest} players. Trim rosters before shrinking below that.`,
+        );
+      }
+      const maxIl = league.teams.reduce(
+        (max, t) => Math.max(max, t.roster.filter((r) => r.slot === "IL").length),
+        0,
+      );
+      if (slots.filter((s) => s === "IL").length < maxIl) {
+        throw new BadRequestException(
+          `A team is holding ${maxIl} player${maxIl === 1 ? "" : "s"} on IL. Move them before removing IL slots.`,
         );
       }
       data.rosterSlots = slots as unknown as object;
@@ -437,7 +447,7 @@ export class LeaguesService {
       commissionerId: league.commissionerId,
       teamCount: league.teamCount,
       scoring: (league.scoring ?? DEFAULT_SCORING_RULES) as Record<string, number>,
-      rosterSlots: (league.rosterSlots ?? [...DEFAULT_ROSTER_SLOTS]) as string[],
+      rosterSlots: normalizeSlots((league.rosterSlots ?? [...DEFAULT_ROSTER_SLOTS]) as string[]),
       faabBudget: league.faabBudget,
       waiverHours: league.waiverHours,
       tradeVetoHours: league.tradeVetoHours,
@@ -460,4 +470,11 @@ function round(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-const SLOT_NAMES = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL", "BN"];
+const SLOT_NAMES = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL", "BN", "IL"];
+
+/** Older leagues predate IL; surface the standard two IL slots until backfilled. */
+function normalizeSlots(slots: string[]): string[] {
+  if (!Array.isArray(slots) || slots.length === 0) return [...DEFAULT_ROSTER_SLOTS];
+  if (slots.includes("IL")) return slots;
+  return [...slots, "IL", "IL"];
+}

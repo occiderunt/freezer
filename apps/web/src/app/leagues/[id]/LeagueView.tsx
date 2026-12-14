@@ -11,6 +11,8 @@ import {
   type LeagueDTO,
   type LeagueUpdate,
   type MatchupDTO,
+  type PlayerSearchResult,
+  type PlayerSearchRow,
   type RosterPlayerDTO,
   type StandingsRow,
 } from "@freezer/shared";
@@ -28,18 +30,32 @@ interface RosterResponse {
   roster: RosterPlayerDTO[];
 }
 
-interface PlayerRow {
+interface PlayerDetail {
   id: string;
   name: string;
   teamAbbr: string | null;
   position: string;
+  rawPosition: string;
   headshot: string | null;
+  injured: boolean;
   weekPoints: number;
   gamesPlayed: number;
-  injured: boolean;
-  ownedByTeamId: string | null;
-  ownedByTeamName: string | null;
-  waiverUntil?: string | null;
+  log: Array<{
+    eventId: string;
+    gameDate: string;
+    opponent: string | null;
+    fantasyPoints: number;
+    minutes: number;
+    stats: Record<string, number>;
+  }>;
+}
+
+interface PlayersMeta {
+  total: number;
+  offset: number;
+  limit: number;
+  availableCount: number;
+  totalCount: number;
 }
 
 type Tab =
@@ -53,6 +69,7 @@ type Tab =
   | "settings";
 
 const STARTER_ORDER = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL"];
+const PLAYER_PAGE_SIZE = 50;
 
 export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO; token: string }) {
   const [league, setLeague] = useState<LeagueDTO>(initialLeague);
@@ -63,9 +80,26 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
   const [roster, setRoster] = useState<RosterResponse | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
   const [slate, setSlate] = useState<GameScore[]>([]);
-  const [players, setPlayers] = useState<PlayerRow[]>([]);
+  const [players, setPlayers] = useState<PlayerSearchRow[]>([]);
+  const [playersMeta, setPlayersMeta] = useState<PlayersMeta>({
+    total: 0,
+    offset: 0,
+    limit: PLAYER_PAGE_SIZE,
+    availableCount: 0,
+    totalCount: 0,
+  });
   const [query, setQuery] = useState("");
   const [position, setPosition] = useState("");
+  const [playerStatus, setPlayerStatus] = useState("all");
+  const [playerSort, setPlayerSort] = useState("points");
+  const [playerDir, setPlayerDir] = useState("desc");
+  const [playersOffset, setPlayersOffset] = useState(0);
+  const [playersVersion, setPlayersVersion] = useState(0);
+  const [draftPlayers, setDraftPlayers] = useState<PlayerSearchRow[]>([]);
+  const [draftQuery, setDraftQuery] = useState("");
+  const [draftVersion, setDraftVersion] = useState(0);
+  const [draftLoading, setDraftLoading] = useState(false);
+  const [detail, setDetail] = useState<PlayerDetail | null>(null);
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loadingPlayers, setLoadingPlayers] = useState(false);
@@ -121,18 +155,63 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
     }
   }, [token]);
 
-  const loadPlayers = useCallback(
-    async (q: string, pos: string) => {
+  const fetchPlayers = useCallback(
+    async (
+      q: string,
+      pos: string,
+      status: string,
+      sort: string,
+      dir: string,
+      offset: number,
+    ) => {
       setLoadingPlayers(true);
       try {
-        const params = new URLSearchParams({ leagueId: league.id, limit: "40" });
+        const params = new URLSearchParams({
+          leagueId: league.id,
+          limit: String(PLAYER_PAGE_SIZE),
+          offset: String(offset),
+          status,
+          sort,
+          dir,
+        });
         if (q) params.set("q", q);
         if (pos) params.set("position", pos);
-        setPlayers(await apiClient<PlayerRow[]>(`/players?${params.toString()}`, token));
+        const res = await apiClient<PlayerSearchResult>(`/players?${params.toString()}`, token);
+        setPlayers(res.players);
+        setPlayersMeta({
+          total: res.total,
+          offset: res.offset,
+          limit: res.limit,
+          availableCount: res.availableCount,
+          totalCount: res.totalCount,
+        });
       } catch {
         setPlayers([]);
       } finally {
         setLoadingPlayers(false);
+      }
+    },
+    [league.id, token],
+  );
+
+  const loadDraftPlayers = useCallback(
+    async (q: string) => {
+      setDraftLoading(true);
+      try {
+        const params = new URLSearchParams({
+          leagueId: league.id,
+          limit: "60",
+          status: "available",
+          sort: "points",
+          dir: "desc",
+        });
+        if (q) params.set("q", q);
+        const res = await apiClient<PlayerSearchResult>(`/players?${params.toString()}`, token);
+        setDraftPlayers(res.players);
+      } catch {
+        setDraftPlayers([]);
+      } finally {
+        setDraftLoading(false);
       }
     },
     [league.id, token],
@@ -143,13 +222,35 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
     void loadRoster();
     void loadDraft();
     void loadSlate();
-    void loadPlayers("", "");
-  }, [loadBoard, loadRoster, loadDraft, loadSlate, loadPlayers]);
+  }, [loadBoard, loadRoster, loadDraft, loadSlate]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void fetchPlayers(query, position, playerStatus, playerSort, playerDir, playersOffset);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [query, position, playerStatus, playerSort, playerDir, playersOffset, playersVersion, fetchPlayers]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadDraftPlayers(draftQuery);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [draftQuery, draftVersion, loadDraftPlayers]);
 
   const refreshRoster = useCallback(() => {
     void loadRoster();
-    void loadPlayers(query, position);
-  }, [loadRoster, loadPlayers, query, position]);
+    setPlayersVersion((v) => v + 1);
+    setDraftVersion((v) => v + 1);
+  }, [loadRoster]);
+
+  async function openPlayer(playerId: string) {
+    try {
+      setDetail(await apiClient<PlayerDetail>(`/players/${playerId}`, token));
+    } catch {
+      notify("Could not load that player.");
+    }
+  }
 
   useEffect(() => {
     const socket = io({
@@ -170,6 +271,7 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
     });
     socket.on("draft:update", () => {
       void loadDraft();
+      setDraftVersion((v) => v + 1);
     });
     socket.on("toast", (payload: { message?: string }) => {
       if (payload?.message) notify(payload.message);
@@ -222,7 +324,10 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
     const mover = rows.find((r) => r.id === playerId);
     if (!mover) return;
     const previousSlot = mover.slot;
-    const occupant = nextSlot === "BN" ? undefined : rows.find((r) => r.slot === nextSlot && r.id !== playerId);
+    const occupant =
+      nextSlot === "BN" || nextSlot === "IL"
+        ? undefined
+        : rows.find((r) => r.slot === nextSlot && r.id !== playerId);
     mover.slot = nextSlot;
     if (occupant) occupant.slot = previousSlot;
     void saveLineup(rows);
@@ -254,7 +359,8 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
       });
       setRoster(data);
       notify("Added to the roster.");
-      void loadPlayers(query, position);
+      setPlayersVersion((v) => v + 1);
+      setDraftVersion((v) => v + 1);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Could not add that player.");
     } finally {
@@ -273,7 +379,8 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
       );
       setRoster(data);
       notify("Player dropped.");
-      void loadPlayers(query, position);
+      setPlayersVersion((v) => v + 1);
+      setDraftVersion((v) => v + 1);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Could not drop that player.");
     } finally {
@@ -307,7 +414,8 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
       });
       await loadDraft();
       await loadRoster();
-      await loadPlayers(query, position);
+      setPlayersVersion((v) => v + 1);
+      setDraftVersion((v) => v + 1);
     } catch (err) {
       notify(err instanceof Error ? err.message : "That pick did not go through.");
     } finally {
@@ -317,7 +425,7 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
 
   const starters = useMemo(() => {
     if (!roster) return [] as Array<{ slot: string; player: RosterPlayerDTO | null }>;
-    const slots = roster.league.rosterSlots.filter((s) => s !== "BN");
+    const slots = roster.league.rosterSlots.filter((s) => s !== "BN" && s !== "IL");
     const ordered = [...slots].sort((a, b) => {
       const ia = STARTER_ORDER.indexOf(a);
       const ib = STARTER_ORDER.indexOf(b);
@@ -333,8 +441,100 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
   }, [roster]);
 
   const bench = useMemo(() => (roster ? roster.roster.filter((p) => p.slot === "BN") : []), [roster]);
+
+  const ilRows = useMemo(() => {
+    if (!roster) return [] as Array<{ slot: string; player: RosterPlayerDTO | null }>;
+    const slots = roster.league.rosterSlots.filter((s) => s === "IL");
+    const pool = roster.roster.filter((p) => p.slot === "IL");
+    return slots.map((slot, index) => ({ slot, player: pool[index] ?? null }));
+  }, [roster]);
+
+  const draftSlotCount = league.rosterSlots.filter((s) => s !== "BN" && s !== "IL").length;
   const isMyPick = draft?.status === "LIVE" && draft.onTheClockTeamId === league.myTeamId;
   const liveGames = slate.filter((g) => g.state === "in").length;
+  const totalPages = Math.max(1, Math.ceil(playersMeta.total / Math.max(1, playersMeta.limit)));
+  const currentPage = Math.floor(playersMeta.offset / Math.max(1, playersMeta.limit)) + 1;
+  const rangeStart = playersMeta.total === 0 ? 0 : playersMeta.offset + 1;
+  const rangeEnd = Math.min(playersMeta.offset + playersMeta.limit, playersMeta.total);
+
+  function slotOptions(player: RosterPlayerDTO): string[] {
+    const slots = roster?.league.rosterSlots ?? [];
+    const out: string[] = [];
+    for (const slot of slots) {
+      if (out.includes(slot)) continue;
+      if (slot === "IL") {
+        if (player.injured || player.slot === "IL") out.push(slot);
+      } else if (canFillSlot(slot, player.position, player.injured)) {
+        out.push(slot);
+      }
+    }
+    if (!out.includes(player.slot)) out.push(player.slot);
+    return out;
+  }
+
+  function rosterRow(player: RosterPlayerDTO | null, slot: string, key: string, emptyLabel = "Empty slot") {
+    if (!player) {
+      return (
+        <div className="slot-row empty" key={key}>
+          <span className="slot-tag">{slot}</span>
+          <div className="player-cell">
+            <span className="player-name">{emptyLabel}</span>
+          </div>
+          <span />
+        </div>
+      );
+    }
+    const nonScoring = slot === "BN" || slot === "IL";
+    return (
+      <div className="slot-row" key={key}>
+        <span className="slot-tag">{slot}</span>
+        <div className="player-cell">
+          {player.headshot && <img className="headshot" src={player.headshot} alt="" loading="lazy" />}
+          <div style={{ minWidth: 0 }}>
+            <div className="player-name">{player.name}</div>
+            <div className="player-meta">
+              {player.teamAbbr ?? "FA"} · {player.position}
+              {player.injured ? " · OUT" : ""}
+              {player.locked ? " · locked" : ""}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span className={`player-points ${nonScoring ? "zero" : ""}`}>
+            {nonScoring ? "0.0" : player.weekPoints.toFixed(1)}
+          </span>
+          <select
+            className="slot-select"
+            value={player.slot}
+            onChange={(e) => changeSlot(player.id, e.target.value)}
+            disabled={busy || player.locked}
+            title={player.locked ? "Locked: their game already started today." : undefined}
+          >
+            {slotOptions(player).map((s) => (
+              <option value={s} key={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+    );
+  }
+
+  function sortPlayers(field: string) {
+    setPlayersOffset(0);
+    if (playerSort === field) {
+      setPlayerDir((d) => (d === "desc" ? "asc" : "desc"));
+    } else {
+      setPlayerSort(field);
+      setPlayerDir(field === "name" || field === "position" ? "asc" : "desc");
+    }
+  }
+
+  function sortIndicator(field: string): string {
+    if (playerSort !== field) return "";
+    return playerDir === "asc" ? " ↑" : " ↓";
+  }
 
   const tabs: Array<[Tab, string]> = [
     ["live", "Live"],
@@ -442,7 +642,7 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
             onClick={() => setTab(key)}
           >
             {label}
-            {key === "players" && <span className="count">{players.length}</span>}
+            {key === "players" && <span className="count">{playersMeta.totalCount}</span>}
           </button>
         ))}
       </nav>
@@ -571,93 +771,23 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
             </div>
             {!roster && <div className="empty-state">Draft your team first.</div>}
             {roster &&
-              starters.map(({ slot, player }, i) => (
-                <div className={`slot-row ${player ? "" : "empty"}`} key={`${slot}-${i}`}>
-                  <span className="slot-tag">{slot}</span>
-                  {player ? (
-                    <div className="player-cell">
-                      {player.headshot && (
-                        <img className="headshot" src={player.headshot} alt="" loading="lazy" />
-                      )}
-                      <div style={{ minWidth: 0 }}>
-                        <div className="player-name">{player.name}</div>
-                        <div className="player-meta">
-                          {player.teamAbbr ?? "FA"} · {player.position}
-                          {player.injured ? " · OUT" : ""}
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="player-cell">
-                      <span className="player-name">Empty slot</span>
-                    </div>
-                  )}
-                  {player ? (
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span className="player-points">{player.weekPoints.toFixed(1)}</span>
-                      <select
-                        className="slot-select"
-                        value={player.slot}
-                        onChange={(e) => changeSlot(player.id, e.target.value)}
-                        disabled={busy}
-                      >
-                        {[
-                          ...roster.league.rosterSlots.filter(
-                            (s, idx, arr) => s !== "BN" && arr.indexOf(s) === idx && canFillSlot(s, player.position),
-                          ),
-                          "BN",
-                        ].map((s) => (
-                          <option value={s} key={s}>
-                            {s}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ) : (
-                    <span />
-                  )}
-                </div>
-              ))}
+              starters.map(({ slot, player }, i) => rosterRow(player, slot, `${slot}-${i}`))}
 
             {bench.length > 0 && (
               <>
                 <div className="bench-label">Bench</div>
-                {bench.map((player) => (
-                  <div className="slot-row" key={player.id}>
-                    <span className="slot-tag">BN</span>
-                    <div className="player-cell">
-                      {player.headshot && (
-                        <img className="headshot" src={player.headshot} alt="" loading="lazy" />
-                      )}
-                      <div style={{ minWidth: 0 }}>
-                        <div className="player-name">{player.name}</div>
-                        <div className="player-meta">
-                          {player.teamAbbr ?? "FA"} · {player.position}
-                        </div>
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span className="player-points zero">{player.weekPoints.toFixed(1)}</span>
-                      <select
-                        className="slot-select"
-                        value="BN"
-                        onChange={(e) => changeSlot(player.id, e.target.value)}
-                        disabled={busy}
-                      >
-                        {[
-                          ...(roster?.league.rosterSlots ?? []).filter(
-                            (s, idx, arr) => s !== "BN" && arr.indexOf(s) === idx && canFillSlot(s, player.position),
-                          ),
-                          "BN",
-                        ].map((s) => (
-                          <option value={s} key={s}>
-                            {s}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                ))}
+                {bench.map((player) => rosterRow(player, "BN", player.id))}
+              </>
+            )}
+
+            {roster && ilRows.length > 0 && (
+              <>
+                <div className="bench-label">
+                  Injured List · {ilRows.filter((r) => r.player).length}/{ilRows.length}
+                </div>
+                {ilRows.map(({ slot, player }, i) =>
+                  rosterRow(player, slot, `il-${i}`, "Empty IL slot"),
+                )}
               </>
             )}
           </section>
@@ -683,7 +813,8 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
               </tbody>
             </table>
             <div className="card-pad muted" style={{ fontSize: 12.5 }}>
-              Slots lock per player once their game tips off. Bench points do not count.
+              Slots lock per player once their game tips off. Bench and IL points do not count. Only
+              injured players can fill an IL slot.
             </div>
           </section>
         </div>
@@ -691,6 +822,12 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
 
       {tab === "players" && (
         <section className="card">
+          <div className="panel-title">
+            <h3>Player pool</h3>
+            <span className="pill">
+              {playersMeta.totalCount} players · {playersMeta.availableCount} free agents
+            </span>
+          </div>
           <div className="filters">
             <input
               className="input"
@@ -698,7 +835,7 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
-                void loadPlayers(e.target.value, position);
+                setPlayersOffset(0);
               }}
             />
             <div className="seg">
@@ -708,7 +845,7 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
                   className={position === pos ? "on" : ""}
                   onClick={() => {
                     setPosition(pos);
-                    void loadPlayers(query, pos);
+                    setPlayersOffset(0);
                   }}
                 >
                   {pos || "ALL"}
@@ -716,66 +853,125 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
               ))}
             </div>
           </div>
-          {loadingPlayers && <div className="empty-state">Loading the wire…</div>}
-          {!loadingPlayers && (
+          <div className="filters subfilters">
+            <div className="seg">
+              {[
+                ["all", "All players"],
+                ["available", "Free agents"],
+                ["mine", "My roster"],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  className={playerStatus === key ? "on" : ""}
+                  onClick={() => {
+                    setPlayerStatus(key);
+                    setPlayersOffset(0);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted pool-count">
+              Showing {rangeStart}–{rangeEnd} of {playersMeta.total}
+            </span>
+          </div>
+          {loadingPlayers && players.length === 0 && (
+            <div className="empty-state">Loading the player pool…</div>
+          )}
+          {(!loadingPlayers || players.length > 0) && (
             <div className="scroll">
               <table className="table">
                 <thead>
                   <tr>
-                    <th>Player</th>
-                    <th className="num">Week</th>
+                    <th>
+                      <button className="th-sort" onClick={() => sortPlayers("name")}>
+                        Player{sortIndicator("name")}
+                      </button>
+                    </th>
+                    <th className="num">
+                      <button className="th-sort" onClick={() => sortPlayers("points")}>
+                        Week{sortIndicator("points")}
+                      </button>
+                    </th>
+                    <th className="num">
+                      <button className="th-sort" onClick={() => sortPlayers("games")}>
+                        GP{sortIndicator("games")}
+                      </button>
+                    </th>
                     <th>Status</th>
                     <th />
                   </tr>
                 </thead>
                 <tbody>
-                  {players.map((p) => (
-                    <tr key={p.id}>
-                      <td>
-                        <div className="player-cell">
-                          {p.headshot && <img className="headshot" src={p.headshot} alt="" loading="lazy" />}
-                          <div style={{ minWidth: 0 }}>
-                            <div className="player-name">{p.name}</div>
-                            <div className="player-meta">
-                              {p.teamAbbr ?? "FA"} · {p.position}
-                              {p.injured ? " · OUT" : ""}
+                  {players.map((p) => {
+                    const onWaivers =
+                      !p.ownedByTeamId &&
+                      p.waiverUntil !== null &&
+                      new Date(p.waiverUntil).getTime() > Date.now();
+                    return (
+                      <tr key={p.id}>
+                        <td>
+                          <div className="player-cell">
+                            {p.headshot && <img className="headshot" src={p.headshot} alt="" loading="lazy" />}
+                            <div style={{ minWidth: 0 }}>
+                              <button className="player-link" onClick={() => void openPlayer(p.id)}>
+                                {p.name}
+                              </button>
+                              <div className="player-meta">
+                                {p.teamAbbr ?? "FA"} · {p.position}
+                                {p.injured ? " · OUT" : ""}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="num">{p.weekPoints.toFixed(1)}</td>
-                      <td className="muted" style={{ fontSize: 12 }}>
-                        {p.ownedByTeamName ?? "free agent"}
-                      </td>
-                      <td style={{ textAlign: "right" }}>
-                        {p.ownedByTeamId === league.myTeamId ? (
-                          <button
-                            className="btn btn-danger btn-sm"
-                            onClick={() => dropPlayer(p.id)}
-                            disabled={busy}
-                          >
-                            Drop
-                          </button>
-                        ) : p.ownedByTeamId ? (
-                          <span className="muted" style={{ fontSize: 11 }}>
-                            taken
-                          </span>
-                        ) : p.waiverUntil && new Date(p.waiverUntil).getTime() > Date.now() ? (
-                          <button className="btn btn-sm" onClick={() => setTab("waivers")} disabled={busy}>
-                            Claim
-                          </button>
-                        ) : (
-                          <button className="btn btn-sm" onClick={() => addPlayer(p.id)} disabled={busy}>
-                            Add
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {players.length === 0 && (
+                        </td>
+                        <td className="num">{p.weekPoints.toFixed(1)}</td>
+                        <td className="num">{p.gamesPlayed}</td>
+                        <td style={{ fontSize: 12 }}>
+                          {p.isMine ? (
+                            <span className="status-pill mine">My roster</span>
+                          ) : p.ownedByTeamName ? (
+                            <span className="muted">{p.ownedByTeamName}</span>
+                          ) : onWaivers ? (
+                            <span className="status-pill waivers">Waivers</span>
+                          ) : (
+                            <span className="status-pill fa">Free agent</span>
+                          )}
+                        </td>
+                        <td style={{ textAlign: "right" }}>
+                          {p.isMine ? (
+                            <button
+                              className="btn btn-danger btn-sm"
+                              onClick={() => void dropPlayer(p.id)}
+                              disabled={busy}
+                            >
+                              Drop
+                            </button>
+                          ) : p.ownedByTeamId ? (
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              owned
+                            </span>
+                          ) : onWaivers ? (
+                            <button className="btn btn-sm" onClick={() => setTab("waivers")} disabled={busy}>
+                              Claim
+                            </button>
+                          ) : (
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => void addPlayer(p.id)}
+                              disabled={busy || !league.myTeamId}
+                            >
+                              Add
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {players.length === 0 && !loadingPlayers && (
                     <tr>
-                      <td colSpan={4}>
-                        <div className="empty-state">Nobody matches that search.</div>
+                      <td colSpan={5}>
+                        <div className="empty-state">Nobody matches those filters.</div>
                       </td>
                     </tr>
                   )}
@@ -783,6 +979,25 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
               </table>
             </div>
           )}
+          <div className="pager">
+            <button
+              className="btn btn-sm"
+              disabled={playersMeta.offset <= 0 || loadingPlayers}
+              onClick={() => setPlayersOffset(Math.max(0, playersMeta.offset - playersMeta.limit))}
+            >
+              ← Prev
+            </button>
+            <span className="muted mono">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              className="btn btn-sm"
+              disabled={playersMeta.offset + playersMeta.limit >= playersMeta.total || loadingPlayers}
+              onClick={() => setPlayersOffset(playersMeta.offset + playersMeta.limit)}
+            >
+              Next →
+            </button>
+          </div>
         </section>
       )}
 
@@ -800,7 +1015,7 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
               </div>
               <div style={{ textAlign: "right" }}>
                 <div className="mono" style={{ fontSize: 20 }}>
-                  {draft ? `${draft.currentPick}/${draft.totalPicks}` : `0/${league.rosterSlots.length * league.teams.length}`}
+                  {draft ? `${draft.currentPick}/${draft.totalPicks}` : `0/${draftSlotCount * league.teams.length}`}
                 </div>
                 <div className="muted" style={{ fontSize: 11 }}>
                   picks made
@@ -842,51 +1057,65 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
               <h3>{isMyPick ? "Your board" : "Best available"}</h3>
               <span className="pill">{draft?.status ?? "setup"}</span>
             </div>
-            <div className="scroll">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Player</th>
-                    <th className="num">Week</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {players
-                    .filter((p) => !p.ownedByTeamId)
-                    .slice(0, 20)
-                    .map((p) => (
-                      <tr key={p.id}>
-                        <td>
-                          <div className="player-name" style={{ fontSize: 13 }}>
-                            {p.name}
-                          </div>
-                          <div className="player-meta">
-                            {p.teamAbbr ?? "FA"} · {p.position}
-                          </div>
-                        </td>
-                        <td className="num">{p.weekPoints.toFixed(1)}</td>
-                        <td style={{ textAlign: "right" }}>
-                          <button
-                            className="btn btn-sm"
-                            onClick={() => makePick(p.id)}
-                            disabled={!isMyPick || busy}
-                          >
-                            Draft
-                          </button>
+            <div className="filters" style={{ paddingTop: 0, borderBottom: "1px solid var(--line-soft)" }}>
+              <input
+                className="input"
+                placeholder="Search the draft board"
+                value={draftQuery}
+                onChange={(e) => setDraftQuery(e.target.value)}
+              />
+            </div>
+            {draftLoading && draftPlayers.length === 0 && (
+              <div className="empty-state">Loading available players…</div>
+            )}
+            {(!draftLoading || draftPlayers.length > 0) && (
+              <div className="scroll">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Player</th>
+                      <th className="num">Week</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {draftPlayers
+                      .filter((p) => !p.ownedByTeamId)
+                      .slice(0, 40)
+                      .map((p) => (
+                        <tr key={p.id}>
+                          <td>
+                            <div className="player-name" style={{ fontSize: 13 }}>
+                              {p.name}
+                            </div>
+                            <div className="player-meta">
+                              {p.teamAbbr ?? "FA"} · {p.position}
+                              {p.injured ? " · OUT" : ""}
+                            </div>
+                          </td>
+                          <td className="num">{p.weekPoints.toFixed(1)}</td>
+                          <td style={{ textAlign: "right" }}>
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => void makePick(p.id)}
+                              disabled={!isMyPick || busy}
+                            >
+                              Draft
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    {draftPlayers.length === 0 && !draftLoading && (
+                      <tr>
+                        <td colSpan={3}>
+                          <div className="empty-state">No available players match that search.</div>
                         </td>
                       </tr>
-                    ))}
-                  {players.length === 0 && (
-                    <tr>
-                      <td colSpan={3}>
-                        <div className="empty-state">No player pool yet. Give the catalog a minute.</div>
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
         </div>
       )}
@@ -912,7 +1141,84 @@ export function LeagueView({ initialLeague, token }: { initialLeague: LeagueDTO;
       )}
 
       {tab === "settings" && league.isCommissioner && (
-        <CommissionerSettings league={league} token={token} notify={notify} onUpdated={setLeague} />
+        <CommissionerSettings
+          league={league}
+          token={token}
+          notify={notify}
+          onUpdated={(next) => {
+            setLeague(next);
+            void loadRoster();
+          }}
+        />
+      )}
+
+      {detail && (
+        <div className="modal-backdrop" onClick={() => setDetail(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div className="player-cell">
+                {detail.headshot && <img className="headshot" src={detail.headshot} alt="" />}
+                <div>
+                  <h3 style={{ margin: 0 }}>{detail.name}</h3>
+                  <div className="player-meta">
+                    {detail.teamAbbr ?? "FA"} · {detail.rawPosition} ({detail.position})
+                    {detail.injured ? " · OUT" : ""}
+                  </div>
+                </div>
+              </div>
+              <button className="btn btn-sm" onClick={() => setDetail(null)}>
+                Close
+              </button>
+            </div>
+            <div className="modal-stats">
+              <div>
+                <span className="muted">Week points</span>
+                <strong className="mono">{detail.weekPoints.toFixed(1)}</strong>
+              </div>
+              <div>
+                <span className="muted">Games this week</span>
+                <strong className="mono">{detail.gamesPlayed}</strong>
+              </div>
+            </div>
+            <div className="scroll" style={{ maxHeight: 340 }}>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Opp</th>
+                    <th className="num">MIN</th>
+                    <th className="num">PTS</th>
+                    <th className="num">REB</th>
+                    <th className="num">AST</th>
+                    <th className="num">FP</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {detail.log.map((row) => (
+                    <tr key={row.eventId}>
+                      <td className="mono" style={{ fontSize: 11.5 }}>
+                        {row.gameDate.slice(0, 10)}
+                      </td>
+                      <td>{row.opponent ?? "—"}</td>
+                      <td className="num">{Math.round(row.minutes ?? 0)}</td>
+                      <td className="num">{Math.round(row.stats?.pts ?? 0)}</td>
+                      <td className="num">{Math.round(row.stats?.reb ?? 0)}</td>
+                      <td className="num">{Math.round(row.stats?.ast ?? 0)}</td>
+                      <td className="num">{row.fantasyPoints.toFixed(1)}</td>
+                    </tr>
+                  ))}
+                  {detail.log.length === 0 && (
+                    <tr>
+                      <td colSpan={7}>
+                        <div className="empty-state">No box scores logged yet.</div>
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && <div className="toast">{toast}</div>}

@@ -11,7 +11,7 @@ interface Props {
   onUpdated: (league: LeagueDTO) => void;
 }
 
-const SLOT_ORDER = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL", "BN"];
+const SLOT_ORDER = ["PG", "SG", "SF", "PF", "C", "G", "F", "UTIL", "BN", "IL"];
 
 const RULE_ORDER = ["PTS", "REB", "AST", "STL", "BLK", "TPM", "TO", "DD", "TD"];
 
@@ -37,7 +37,7 @@ export function CommissionerSettings({ league, token, notify, onUpdated }: Props
   const [busy, setBusy] = useState(false);
 
   const totalSlots = SLOT_ORDER.reduce((sum, slot) => sum + (counts[slot] ?? 0), 0);
-  const starters = totalSlots - (counts.BN ?? 0);
+  const starters = totalSlots - (counts.BN ?? 0) - (counts.IL ?? 0);
 
   async function save() {
     const slots: string[] = [];
@@ -143,7 +143,7 @@ export function CommissionerSettings({ league, token, notify, onUpdated }: Props
           <div className="panel-title">
             <h3>Roster slots</h3>
             <span className="pill">
-              {starters} starters · {totalSlots} total
+              {starters} starters · {counts.IL ?? 0} IL · {totalSlots} total
             </span>
           </div>
           <div className="settings-grid two">

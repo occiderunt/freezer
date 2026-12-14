@@ -1,7 +1,9 @@
 import { Injectable, NotFoundException } from "@nestjs/common";
-import { normalizePosition, weekWindow } from "@freezer/shared";
+import { normalizePosition, weekWindow, type PlayerSearchResult } from "@freezer/shared";
 import { PrismaService } from "../prisma/prisma.service";
 import { LeaguesService } from "../leagues/leagues.service";
+
+type SortKey = "points" | "name" | "position" | "games";
 
 @Injectable()
 export class PlayersService {
@@ -12,15 +14,36 @@ export class PlayersService {
 
   async search(
     userId: string,
-    opts: { leagueId?: string; q?: string; position?: string; limit?: number },
-  ) {
-    const limit = Math.min(Math.max(Number(opts.limit ?? 60) || 60, 1), 200);
+    opts: {
+      leagueId?: string;
+      q?: string;
+      position?: string;
+      status?: string;
+      sort?: string;
+      dir?: string;
+      limit?: number;
+      offset?: number;
+    },
+  ): Promise<PlayerSearchResult> {
+    const limit = Math.min(Math.max(Number(opts.limit ?? 50) || 50, 1), 500);
+    const offset = Math.max(Math.round(Number(opts.offset ?? 0) || 0), 0);
     const q = String(opts.q ?? "").trim();
     const position = String(opts.position ?? "").trim().toUpperCase();
+    const status = String(opts.status ?? "all").trim().toLowerCase();
+    const sort = normalizeSort(opts.sort);
+    const requestedDir = String(opts.dir ?? "").toLowerCase();
+    const dir: "asc" | "desc" =
+      requestedDir === "asc" || requestedDir === "desc"
+        ? requestedDir
+        : sort === "name" || sort === "position"
+          ? "asc"
+          : "desc";
 
     let taken = new Map<string, { teamId: string; teamName: string }>();
+    let myTeamId: string | null = null;
     if (opts.leagueId) {
-      await this.leagues.ensureMember(userId, opts.leagueId);
+      const { team } = await this.leagues.ensureMember(userId, opts.leagueId);
+      myTeamId = team.id;
       const owned = await this.prisma.rosterEntry.findMany({
         where: { team: { leagueId: opts.leagueId } },
         include: { team: true },
@@ -30,50 +53,77 @@ export class PlayersService {
 
     const where: Record<string, unknown> = { active: true };
     if (q) where.name = { contains: q, mode: "insensitive" };
-    if (position === "G") where.position = { startsWith: "G" };
-    if (position === "F") where.position = { startsWith: "F" };
-    if (position === "C") where.position = { startsWith: "C" };
-
-    const rows = await this.prisma.player.findMany({
+    const all = await this.prisma.player.findMany({
       where: where as never,
-      take: limit * 3,
       orderBy: [{ name: "asc" }],
     });
 
     const week = weekWindow();
-    const sums = rows.length
+    const sums = all.length
       ? await this.prisma.playerGameStat.groupBy({
           by: ["playerId"],
-          where: { playerId: { in: rows.map((r) => r.id) }, gameDate: { gte: week.start, lte: week.end } },
+          where: { playerId: { in: all.map((r) => r.id) }, gameDate: { gte: week.start, lte: week.end } },
           _sum: { fantasyPoints: true },
           _count: { playerId: true },
         })
       : [];
     const points = new Map(sums.map((s) => [s.playerId, { total: s._sum.fantasyPoints ?? 0, games: s._count.playerId }]));
 
-    return rows
-      .map((p) => {
-        const stat = points.get(p.id);
-        const owner = taken.get(p.id) ?? null;
-        return {
-          id: p.id,
-          name: p.name,
-          teamAbbr: p.teamAbbr,
-          teamId: p.teamId,
-          position: normalizePosition(p.position),
-          rawPosition: p.position,
-          headshot: p.headshot,
-          injured: p.injured,
-          active: p.active,
-          weekPoints: round(stat?.total ?? 0),
-          gamesPlayed: stat?.games ?? 0,
-          ownedByTeamId: owner?.teamId ?? null,
-          ownedByTeamName: owner?.teamName ?? null,
-          waiverUntil: p.waiverUntil ? p.waiverUntil.toISOString() : null,
-        };
-      })
-      .sort((a, b) => b.weekPoints - a.weekPoints || a.name.localeCompare(b.name))
-      .slice(0, limit);
+    const mapped = all.map((p) => {
+      const stat = points.get(p.id);
+      const owner = taken.get(p.id) ?? null;
+      return {
+        id: p.id,
+        name: p.name,
+        teamAbbr: p.teamAbbr,
+        teamId: p.teamId,
+        position: normalizePosition(p.position),
+        rawPosition: p.position,
+        headshot: p.headshot,
+        injured: p.injured,
+        active: p.active,
+        weekPoints: round(stat?.total ?? 0),
+        gamesPlayed: stat?.games ?? 0,
+        ownedByTeamId: owner?.teamId ?? null,
+        ownedByTeamName: owner?.teamName ?? null,
+        isMine: Boolean(owner && myTeamId && owner.teamId === myTeamId),
+        waiverUntil: p.waiverUntil ? p.waiverUntil.toISOString() : null,
+      };
+    });
+
+    const filtered = mapped.filter((p) => {
+      if (position === "G" || position === "F" || position === "C") {
+        if (p.position !== position) return false;
+      }
+      if (status === "available") return !p.ownedByTeamId;
+      if (status === "owned") return Boolean(p.ownedByTeamId);
+      if (status === "mine") return p.isMine;
+      return true;
+    });
+
+    const positionRank: Record<string, number> = { G: 0, F: 1, C: 2 };
+    const sign = dir === "asc" ? 1 : -1;
+    filtered.sort((a, b) => {
+      let cmp = 0;
+      if (sort === "name") cmp = a.name.localeCompare(b.name);
+      else if (sort === "position") cmp = (positionRank[a.position] ?? 9) - (positionRank[b.position] ?? 9);
+      else if (sort === "games") cmp = a.gamesPlayed - b.gamesPlayed;
+      else cmp = a.weekPoints - b.weekPoints;
+      return cmp * sign || a.name.localeCompare(b.name);
+    });
+
+    // Counts ignore the text/position filters so the header can show pool totals.
+    let availableCount = 0;
+    for (const p of mapped) if (!p.ownedByTeamId) availableCount += 1;
+
+    return {
+      players: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      offset,
+      limit,
+      availableCount,
+      totalCount: mapped.length,
+    };
   }
 
   async detail(playerId: string) {
@@ -114,6 +164,12 @@ export class PlayersService {
       })),
     };
   }
+}
+
+function normalizeSort(value?: string): SortKey {
+  const v = String(value ?? "").toLowerCase();
+  if (v === "name" || v === "position" || v === "games") return v;
+  return "points";
 }
 
 function round(n: number): number {

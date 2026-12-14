@@ -83,7 +83,7 @@ export async function scoreLeague(leagueId: string, opts: { publish?: boolean } 
         daySlot.get(`${teamId}:${stat.playerId}:${day}`) ??
         defaultSlot.get(`${teamId}:${stat.playerId}`) ??
         "BN";
-      if (slot === "BN") continue;
+      if (slot === "BN" || slot === "IL") continue;
       totals.set(teamId, (totals.get(teamId) ?? 0) + points);
     }
   }
